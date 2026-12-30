@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -u
+
+ok=0
+fail=0
+
+check() {
+  local label=$1
+  shift
+  if "$@"; then
+    printf 'OK   %s\n' "$label"
+    ok=$((ok + 1))
+  else
+    printf 'MISS %s\n' "$label"
+    fail=$((fail + 1))
+  fi
+}
+
+check 'modprobe config' test -r /usr/lib/modprobe.d/tongfang-alc256-audio.conf
+check 'HDA firmware patch' test -r /usr/lib/firmware/tongfang-alc256-headset-mic.fw
+check 'speaker ACP path' test -r /etc/alsa-card-profile/mixer/paths/analog-output-speaker.conf
+check 'headphone-mic ACP path' test -r /etc/alsa-card-profile/mixer/paths/analog-input-headphone-mic.conf
+check 'headset-mic ACP path' test -r /etc/alsa-card-profile/mixer/paths/analog-input-headset-mic.conf
+check 'internal-mic ACP path' test -r /etc/alsa-card-profile/mixer/paths/analog-input-internal-mic.conf
+check 'ACP output common include' test -r /etc/alsa-card-profile/mixer/paths/analog-output.conf.common
+check 'ACP input common include' test -r /etc/alsa-card-profile/mixer/paths/analog-input-mic.conf.common
+
+if grep -q 'model=headset-mode-no-hp-mic' /usr/lib/modprobe.d/tongfang-alc256-audio.conf 2>/dev/null; then
+  printf 'OK   headset-mode-no-hp-mic selected\n'
+  ok=$((ok + 1))
+else
+  printf 'MISS headset-mode-no-hp-mic selected\n'
+  fail=$((fail + 1))
+fi
+
+if grep -qE '^0x19[[:space:]]+0x01a1913c' /usr/lib/firmware/tongfang-alc256-headset-mic.fw 2>/dev/null; then
+  printf 'OK   headset mic pin 0x19 override\n'
+  ok=$((ok + 1))
+else
+  printf 'MISS headset mic pin 0x19 override\n'
+  fail=$((fail + 1))
+fi
+
+printf '\n%d checks passed, %d missing\n' "$ok" "$fail"
+test "$fail" -eq 0

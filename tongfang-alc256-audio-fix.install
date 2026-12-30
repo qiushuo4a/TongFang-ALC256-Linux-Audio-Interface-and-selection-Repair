@@ -1,0 +1,40 @@
+post_install() {
+  if [[ -e /etc/modprobe.d/tongfang-mic-fix.conf ]]; then
+    printf '%s\n' 'WARNING: old /etc/modprobe.d/tongfang-mic-fix.conf exists.'
+    printf '%s\n' 'It can override or combine with /usr/lib/modprobe.d/tongfang-alc256-audio.conf.'
+    printf '%s\n' 'Back it up, remove it, run sudo mkinitcpio -P, then reboot when ready.'
+  fi
+  if [[ -n ${ACP_PATHS_DIR:-} ]]; then
+    printf '%s\n' 'WARNING: ACP_PATHS_DIR is set and has priority over the package ACP paths.'
+  fi
+  for home in /home/*; do
+    [[ -d $home/.config/alsa-card-profile ]] || continue
+    printf 'WARNING: user ACP override exists: %s\n' "$home/.config/alsa-card-profile"
+    printf '%s\n' 'Move it aside manually if you want the /etc package paths to take effect.'
+  done
+  cat <<'MSG'
+TongFang ALC256 audio fix installed.
+
+The package installs system ACP paths under /etc, a modprobe drop-in under
+/usr/lib/modprobe.d, and an HDA firmware patch under /usr/lib/firmware.
+It never changes /home, restarts audio, removes old files, or reboots.
+
+Read /usr/share/doc/tongfang-alc256-audio-fix/README.md for migration and
+rollback steps. The kernel part requires a reboot (and may require mkinitcpio -P
+after removing an old /etc modprobe file); ACP-only changes need a user audio
+service restart.
+MSG
+}
+
+post_upgrade() {
+  post_install
+}
+
+post_remove() {
+  cat <<'MSG'
+TongFang ALC256 audio fix removed. Any .pacsave files under /etc are kept by
+pacman when locally modified. The package never removes user ACP overrides or
+restores an old /etc modprobe file. Reboot to return the kernel routing to a
+different configuration.
+MSG
+}
