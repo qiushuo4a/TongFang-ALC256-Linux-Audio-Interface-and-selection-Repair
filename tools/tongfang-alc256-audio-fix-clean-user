@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# Remove user-level experiment overrides so the system package under /etc wins.
+# Run as the desktop user for ~/.config cleanup; use --system as root for old
+# interfering /etc/modprobe.d files. Files are backed up before removal.
+set -u
+
+usage() {
+  cat <<'EOF'
+Usage: tongfang-alc256-audio-fix-clean-user [--dry-run|-n] [--yes|-y] [--system]
+
+Default (desktop user): back up and remove the ALC256 experiment files under
+~/.config (ACP overrides, WirePlumber/PipeWire drop-ins, ALSA asoundrc).
+--system (root): back up and remove known conflicting old modprobe files under
+/etc/modprobe.d. It never edits package-owned /etc/alsa-card-profile files.
+EOF
+}
+
+dry_run=0
+assume_yes=0
+system_mode=0
+
+while (($#)); do
+  case "$1" in
+    -n|--dry-run) dry_run=1 ;;
+    -y|--yes) assume_yes=1 ;;
+    --system) system_mode=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
+confirm() {
+  if ((assume_yes)); then return 0; fi
+  printf 'Proceed? [y/N] '
+  local answer
+  read -r answer || return 1
+  [[ $answer == y || $answer == Y ]]
+}
+
+if ((system_mode)); then
+  if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+    echo 'ERROR: --system must be run as root.' >&2
+    exit 1
+  fi
+  mapfile -t candidates < <(printf '%s\n' \
+    /etc/modprobe.d/tongfang-mic-fix.conf \
+    /etc/modprobe.d/tongfang-alc256-audio.conf | while IFS= read -r p; do
+      [[ -e $p ]] && printf '%s\n' "$p"
+    done)
+  if ((${#candidates[@]} == 0)); then
+    echo 'No known conflicting system files under /etc/modprobe.d were found.'
+    exit 0
+  fi
+  printf 'The following old /etc/modprobe.d files can override the package:\n'
+  printf '  %s\n' "${candidates[@]}"
+  confirm || { echo 'Cancelled.'; exit 0; }
+  if ((dry_run)); then echo 'Dry run: nothing changed.'; exit 0; fi
+  backup_dir="/var/backups/tongfang-alc256-audio-fix-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p -- "$backup_dir"
+  for path in "${candidates[@]}"; do
+    cp -p -- "$path" "$backup_dir/$(basename -- "$path")"
+    rm -- "$path"
+    printf 'Removed %s\n' "$path"
+  done
+  printf 'Backup: %s\n' "$backup_dir"
+  cat <<'MSG'
+The kernel modprobe/initramfs may still contain the old option.
+Run: sudo mkinitcpio -P
+Then reboot.
+MSG
+  exit 0
+fi
+
+if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+  echo 'ERROR: run this command as your desktop user (not root).' >&2
+  echo 'For old /etc/modprobe.d files, run: sudo tongfang-alc256-audio-fix-clean-user --system' >&2
+  exit 1
+fi
+
+# Candidate files with the first-line marker used by the experiment versions.
+# Only matching files are backed up and removed.
+entries=(
+  "$HOME/.config/alsa-card-profile/mixer/profile-sets/tongfang-alc256-independent.conf|^; (Experimental ACP profile for TongFang ALC256|TongFang ALC256 ACP profile-set)"
+  "$HOME/.config/alsa-card-profile/mixer/paths/analog-output-speaker-independent.conf|^; (Experimental output path: control the speaker only|TongFang ALC256 independent speaker output path)"
+  "$HOME/.config/alsa-card-profile/mixer/paths/analog-output-headphones-independent.conf|^; (Experimental output path: control the headphone jack only|TongFang ALC256 independent headphone output path)"
+  "$HOME/.config/alsa-card-profile/mixer/paths/analog-input-mic.conf|^; TongFang audio experiment: keep the Mic port selectable"
+  "$HOME/.config/alsa-card-profile/mixer/paths/analog-input-mic.conf.common|^; TongFang audio experiment: common microphone elements"
+  "$HOME/.config/wireplumber/wireplumber.conf.d/90-tongfang-alc256-profile.conf|^# (User-level experiment configuration|System-level WirePlumber rule for the TongFang ALC256)"
+  "$HOME/.config/pipewire/client.conf.d/91-tongfang-alc256-fixed-pcms.conf|^# (Example only\. This belongs in ~/\.config/pipewire/client\.conf\.d|System-level PipeWire client rule for the TongFang)"
+  "$HOME/.config/alsa/asoundrc|^# (EXAMPLE ONLY\. Merge these named PCMs|System-level ALSA PCM aliases for the TongFang)"
+)
+
+files=()
+for entry in "${entries[@]}"; do
+  path=${entry%%|*}
+  marker=${entry#*|}
+  [[ -f $path ]] || continue
+  if head -n 1 "$path" | grep -Eq "$marker"; then
+    files+=("$path")
+  else
+    printf 'SKIP (not created by this experiment): %s\n' "$path"
+  fi
+done
+
+if ((${#files[@]} == 0)); then
+  echo 'No known ALC256 experiment files under ~/.config were found.'
+else
+  printf 'The following user-level files will be backed up and removed:\n'
+  printf '  %s\n' "${files[@]}"
+  confirm || { echo 'Cancelled.'; exit 0; }
+  if ((dry_run)); then
+    echo 'Dry run: nothing changed.'
+  else
+    backup_dir="$HOME/.config/tongfang-alc256-audio-fix-backup-$(date +%Y%m%d-%H%M%S)"
+    mkdir -p -- "$backup_dir"
+    for path in "${files[@]}"; do
+      cp -p -- "$path" "$backup_dir/$(basename -- "$path")"
+      rm -- "$path"
+      printf 'Removed %s\n' "$path"
+    done
+    printf 'Backup: %s\n' "$backup_dir"
+  fi
+fi
+
+if ((dry_run)); then
+  exit 0
+fi
+
+# Remove only empty directories left behind by the experiment.
+for dir in \
+  "$HOME/.config/alsa-card-profile/mixer/profile-sets" \
+  "$HOME/.config/alsa-card-profile/mixer/paths" \
+  "$HOME/.config/alsa-card-profile/mixer" \
+  "$HOME/.config/alsa-card-profile" \
+  "$HOME/.config/wireplumber/wireplumber.conf.d" \
+  "$HOME/.config/wireplumber" \
+  "$HOME/.config/pipewire/client.conf.d" \
+  "$HOME/.config/pipewire" \
+  "$HOME/.config/alsa"; do
+  [[ -d $dir ]] && rmdir --ignore-fail-on-non-empty -- "$dir" 2>/dev/null || true
+done
+
+# Report anything else that might still shadow system package files.
+echo
+echo 'Remaining user-level audio overrides to review (not removed automatically):'
+found=0
+for dir in \
+  "$HOME/.config/alsa-card-profile" \
+  "$HOME/.config/wireplumber" \
+  "$HOME/.config/pipewire" \
+  "$HOME/.config/alsa"; do
+  [[ -d $dir ]] || continue
+  while IFS= read -r path; do
+    printf '  %s\n' "$path"
+    found=1
+  done < <(find "$dir" -type f 2>/dev/null)
+done
+for path in "$HOME/.asoundrc"; do
+  if [[ -e $path ]]; then
+    printf '  %s (legacy ALSA user config)\n' "$path"
+    found=1
+  fi
+done
+((found)) || echo '  (none)'
+
+cat <<'MSG'
+Restart the user audio services after removing user overrides:
+  systemctl --user restart wireplumber pipewire pipewire-pulse
+For old /etc/modprobe.d files (requires root):
+  sudo tongfang-alc256-audio-fix-clean-user --system
+MSG

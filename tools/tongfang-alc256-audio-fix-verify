@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
+# Verify the installed TongFang ALC256 audio package files and flag user overrides.
 set -u
 
 ok=0
 fail=0
+warn=0
 
 check() {
   local label=$1
@@ -16,8 +18,30 @@ check() {
   fi
 }
 
+check_grep() {
+  local label=$1 pattern=$2 file=$3
+  if grep -Eq -- "$pattern" "$file" 2>/dev/null; then
+    printf 'OK   %s\n' "$label"
+    ok=$((ok + 1))
+  else
+    printf 'MISS %s\n' "$label"
+    fail=$((fail + 1))
+  fi
+}
+
+notice() {
+  printf 'WARN %s\n' "$1"
+  warn=$((warn + 1))
+}
+
+# Kernel / firmware
 check 'modprobe config' test -r /usr/lib/modprobe.d/tongfang-alc256-audio.conf
 check 'HDA firmware patch' test -r /usr/lib/firmware/tongfang-alc256-headset-mic.fw
+check_grep 'headset-mode-no-hp-mic selected' '^options snd-hda-intel model=headset-mode-no-hp-mic patch=tongfang-alc256-headset-mic\.fw$' /usr/lib/modprobe.d/tongfang-alc256-audio.conf
+check_grep 'headset mic pin 0x19 override' '^0x19 0x01a1913c$' /usr/lib/firmware/tongfang-alc256-headset-mic.fw
+check_grep 'independent headphone HDA hint' '^indep_hp = yes$' /usr/lib/firmware/tongfang-alc256-headset-mic.fw
+
+# ACP input fixes and shared includes
 check 'speaker ACP path' test -r /etc/alsa-card-profile/mixer/paths/analog-output-speaker.conf
 check 'headphone-mic ACP path' test -r /etc/alsa-card-profile/mixer/paths/analog-input-headphone-mic.conf
 check 'headset-mic ACP path' test -r /etc/alsa-card-profile/mixer/paths/analog-input-headset-mic.conf
@@ -25,21 +49,82 @@ check 'internal-mic ACP path' test -r /etc/alsa-card-profile/mixer/paths/analog-
 check 'ACP output common include' test -r /etc/alsa-card-profile/mixer/paths/analog-output.conf.common
 check 'ACP input common include' test -r /etc/alsa-card-profile/mixer/paths/analog-input-mic.conf.common
 
-if grep -q 'model=headset-mode-no-hp-mic' /usr/lib/modprobe.d/tongfang-alc256-audio.conf 2>/dev/null; then
-  printf 'OK   headset-mode-no-hp-mic selected\n'
-  ok=$((ok + 1))
+# Independent-output ACP profile
+check 'independent ACP profile-set' test -r /etc/alsa-card-profile/mixer/profile-sets/tongfang-alc256-independent.conf
+check 'independent speaker output path' test -r /etc/alsa-card-profile/mixer/paths/analog-output-speaker-independent.conf
+check 'independent headphone output path' test -r /etc/alsa-card-profile/mixer/paths/analog-output-headphones-independent.conf
+
+# WirePlumber / PipeWire / ALSA named outputs
+check 'WirePlumber ALC256 rule' test -r /etc/wireplumber/wireplumber.conf.d/90-tongfang-alc256-profile.conf
+check 'PipeWire fixed-output rule' test -r /etc/pipewire/client.conf.d/91-tongfang-alc256-fixed-pcms.conf
+check 'ALSA named output config' test -r /etc/alsa/conf.d/90-tongfang-alc256-outputs.conf
+check 'user cleanup tool' test -x /usr/bin/tongfang-alc256-audio-fix-clean-user
+
+# Content checks
+check_grep 'speaker path allows manual selection' '^state\.plugged = unknown$' /etc/alsa-card-profile/mixer/paths/analog-output-speaker.conf
+if grep -A2 '^\[Jack Headphone\]' /etc/alsa-card-profile/mixer/paths/analog-output-speaker.conf 2>/dev/null | grep -q '^state.plugged = unknown$'; then
+  printf 'OK   speaker Jack Headphone override\n'; ok=$((ok + 1))
 else
-  printf 'MISS headset-mode-no-hp-mic selected\n'
-  fail=$((fail + 1))
+  printf 'MISS speaker Jack Headphone override\n'; fail=$((fail + 1))
+fi
+if ! grep -q '^\[Jack Headphone Mic\]' /etc/alsa-card-profile/mixer/paths/analog-input-headphone-mic.conf 2>/dev/null &&
+   ! grep -q '^\[Jack Headphone Mic\]' /etc/alsa-card-profile/mixer/paths/analog-input-headset-mic.conf 2>/dev/null; then
+  printf 'OK   input paths release shared Headphone Mic jack\n'; ok=$((ok + 1))
+else
+  printf 'MISS input paths release shared Headphone Mic jack\n'; fail=$((fail + 1))
 fi
 
-if grep -qE '^0x19[[:space:]]+0x01a1913c' /usr/lib/firmware/tongfang-alc256-headset-mic.fw 2>/dev/null; then
-  printf 'OK   headset mic pin 0x19 override\n'
-  ok=$((ok + 1))
+profile=/etc/alsa-card-profile/mixer/profile-sets/tongfang-alc256-independent.conf
+check_grep 'dual profile uses speaker PCM 0' '^device-strings = hw:%f,0$' "$profile"
+check_grep 'dual profile uses headphone PCM 2' '^device-strings = hw:%f,2$' "$profile"
+check_grep 'dual profile keeps input mapping' '^input-mappings = analog-stereo-input$' "$profile"
+check_grep 'dual profile is preferred' '^[[:space:]]*device\.profile = "output:analog-stereo-speaker\+output:analog-stereo-headphones\+input:analog-stereo-input"$' /etc/wireplumber/wireplumber.conf.d/90-tongfang-alc256-profile.conf
+if grep -q '^skip-probe' "$profile" 2>/dev/null; then
+  printf 'MISS ACP profile probes mixer paths\n'; fail=$((fail + 1))
 else
-  printf 'MISS headset mic pin 0x19 override\n'
-  fail=$((fail + 1))
+  printf 'OK   ACP profile probes mixer paths\n'; ok=$((ok + 1))
+fi
+for p in analog-output-speaker-independent analog-output-headphones-independent; do
+  if grep -A3 '^\[Element Master\]' "/etc/alsa-card-profile/mixer/paths/$p.conf" 2>/dev/null | grep -q '^volume = zero$'; then
+    printf 'OK   Master fixed at 0 dB in %s\n' "$p"; ok=$((ok + 1))
+  else
+    printf 'MISS Master fixed at 0 dB in %s\n' "$p"; fail=$((fail + 1))
+  fi
+done
+check_grep 'WirePlumber/PipeWire fixed output rule uses object path' 'target\.object = "alsa:acp:PCH:0:playback"' /etc/pipewire/client.conf.d/91-tongfang-alc256-fixed-pcms.conf
+check_grep 'fixed output rule disables moving' '^[[:space:]]*node\.dont-move = true$' /etc/pipewire/client.conf.d/91-tongfang-alc256-fixed-pcms.conf
+check_grep 'fixed output rule disables fallback' '^[[:space:]]*node\.dont-fallback = true$' /etc/pipewire/client.conf.d/91-tongfang-alc256-fixed-pcms.conf
+check_grep 'ALSA speaker alias' '^[[:space:]]*playback_node "alsa:acp:PCH:0:playback"$' /etc/alsa/conf.d/90-tongfang-alc256-outputs.conf
+check_grep 'ALSA headphone alias' '^[[:space:]]*playback_node "alsa:acp:PCH:1:playback"$' /etc/alsa/conf.d/90-tongfang-alc256-outputs.conf
+
+# Interference warnings (do not make package file checks fail)
+for p in \
+  "$HOME/.config/alsa-card-profile/mixer/profile-sets/tongfang-alc256-independent.conf" \
+  "$HOME/.config/alsa-card-profile/mixer/paths/analog-output-speaker-independent.conf" \
+  "$HOME/.config/alsa-card-profile/mixer/paths/analog-output-headphones-independent.conf" \
+  "$HOME/.config/wireplumber/wireplumber.conf.d/90-tongfang-alc256-profile.conf" \
+  "$HOME/.config/pipewire/client.conf.d/91-tongfang-alc256-fixed-pcms.conf" \
+  "$HOME/.config/alsa/asoundrc" "$HOME/.asoundrc"; do
+  [[ -e $p ]] && notice "user override may shadow the package: $p"
+done
+[[ -e /etc/modprobe.d/tongfang-mic-fix.conf ]] && notice 'old /etc/modprobe.d/tongfang-mic-fix.conf exists; run clean-user --system'
+[[ -n ${ACP_PATHS_DIR:-} ]] && notice 'ACP_PATHS_DIR is set and can override packaged ACP paths'
+
+# Runtime checks are advisory until after reboot.
+if [[ -r /proc/asound/pcm ]]; then
+  if grep -q '^00-02: ALC256 Alt Analog .*playback' /proc/asound/pcm 2>/dev/null; then
+    printf 'OK   runtime ALC256 Alt Analog playback PCM\n'; ok=$((ok + 1))
+  else
+    notice 'ALC256 Alt Analog playback PCM not active yet; reboot may be required'
+  fi
+fi
+if [[ -r /sys/class/sound/hwC0D0/hints ]]; then
+  if grep -q '^indep_hp = yes$' /sys/class/sound/hwC0D0/hints 2>/dev/null; then
+    printf 'OK   runtime indep_hp hint active\n'; ok=$((ok + 1))
+  else
+    notice 'runtime indep_hp hint not active yet; reboot may be required'
+  fi
 fi
 
-printf '\n%d checks passed, %d missing\n' "$ok" "$fail"
+printf '\n%d checks passed, %d missing, %d warnings\n' "$ok" "$fail" "$warn"
 test "$fail" -eq 0
